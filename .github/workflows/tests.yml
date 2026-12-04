@@ -74,21 +74,14 @@ jobs:
       - name: Check guarded announcement receipts and ownership offline
         run: python -m unittest discover -s integrations/vaca-announce/home_assistant/tests -v
       - name: Check intercom without HA, network or real media
-        run: 'python -m unittest discover -s integrations/show5-intercom/tests -v
-
+        run: |
+          python -m unittest discover -s integrations/show5-intercom/tests -v
           node --check integrations/show5-intercom/www/show5-intercom-card.js
-
           node --input-type=module --check < integrations/show5-intercom/www/show5-call-panel.js
-
           node integrations/show5-intercom/tests/test_frontend.cjs
-
           node integrations/show5-intercom/tests/test_readiness.cjs
-
           node integrations/show5-intercom/tests/test_duplicate_import.cjs
-
           node integrations/show5-intercom/tests/test_call_panel.cjs
-
-          '
     timeout-minutes: 30
   display-tests:
     name: Clock, motion and native authentication
@@ -108,11 +101,9 @@ jobs:
         with:
           node-version: '22'
       - name: Test synthetic display lifecycle without HA or cameras
-        run: 'node --test integrations/show5-display/tests/*.cjs
-
-          python -m unittest discover -s integrations/show5-display/tests -p ''test_*.py'' -v
-
-          '
+        run: |
+          node --test integrations/show5-display/tests/*.cjs
+          python -m unittest discover -s integrations/show5-display/tests -p 'test_*.py' -v
     timeout-minutes: 30
   fcc-voice-tests:
     name: FCC voice protocol and failure handling
@@ -208,11 +199,9 @@ jobs:
       - name: Install isolated conversation runtime
         run: python -m pip install --require-hashes -r tests/requirements-voice.txt
       - name: Test native script routing without devices or provider access
-        run: 'PYTHONPATH=tests python -c ''import test_voice_controls; assert test_voice_controls.HA_AVAILABLE, "HA runtime dependencies must be available"''
-
+        run: |
+          PYTHONPATH=tests python -c 'import test_voice_controls; assert test_voice_controls.HA_AVAILABLE, "HA runtime dependencies must be available"'
           python -m unittest discover -s tests -p test_voice_controls.py -v
-
-          '
     timeout-minutes: 30
   ci-gate:
     name: CI gate
