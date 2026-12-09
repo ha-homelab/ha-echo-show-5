@@ -288,6 +288,9 @@ async function main() {
       assert.equal(await month.textContent(),'January · 2027');
       assert.equal(await weekday.textContent(),'Friday');
       await page.emulateMedia({reducedMotion:'reduce'});
+      // WebKit can report the emulated preference after emulateMedia resolves;
+      // wait for it so the seconds arc is asserted against the reduced-motion path.
+      await eventually(async()=>page.evaluate(()=>matchMedia('(prefers-reduced-motion: reduce)').matches),true,'Reduced motion is active');
       await page.clock.runFor(1250);
       assert.match(await arc.getAttribute('stroke-dasharray'),/^1 60$/);
       assert.equal(await seconds.textContent(),'01');
