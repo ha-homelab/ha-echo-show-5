@@ -1,5 +1,8 @@
 import asyncio
 import importlib.util
+from importlib.metadata import PackageNotFoundError, version
+import hashlib
+import pickle
 import json
 from pathlib import Path
 import sys
@@ -16,7 +19,12 @@ from wyoming.tts import Synthesize, SynthesizeVoice
 spec = importlib.util.spec_from_file_location("fcc_cloud_speech", Path(__file__).parents[1] / "cloud_speech.py")
 cloud = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = cloud
-spec.loader.exec_module(cloud)
+adapter_root = Path(__file__).parents[1]
+sys.path.insert(0, str(adapter_root))
+try:
+    spec.loader.exec_module(cloud)
+finally:
+    sys.path.remove(str(adapter_root))
 
 
 def response(*parts):
@@ -33,6 +41,7 @@ class FakeProvider:
         self.tts_calls = []
         self.delay = 0
         self.error = None
+        self.transcript = "Синтетическая проверка."
         self.started = asyncio.Event()
         self.cancelled = asyncio.Event()
         self.tts_audio = b"\0" * 22050
@@ -44,7 +53,7 @@ class FakeProvider:
             await asyncio.sleep(self.delay)
             if self.error:
                 raise self.error
-            return "Синтетическая проверка."
+            return self.transcript
         except asyncio.CancelledError:
             self.cancelled.set()
             raise
@@ -52,10 +61,40 @@ class FakeProvider:
     async def synthesize(self, text):
         self.tts_calls.append(text)
         self.started.set()
-        await asyncio.sleep(self.delay)
-        if self.error:
-            raise self.error
-        return self.tts_audio
+        try:
+            await asyncio.sleep(self.delay)
+            if self.error:
+                raise self.error
+            return self.tts_audio
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+
+
+class ProtocolBindingsTests(unittest.TestCase):
+    def test_complete_wire_descriptors_match_the_upstream_sdk(self):
+        from riva_proto import riva_common_pb2
+        manifest = json.loads((adapter_root / "riva_proto/UPSTREAM.json").read_text())
+        for module in (cloud.rasr, cloud.rtts, cloud.raudio, riva_common_pb2):
+            with self.subTest(descriptor=module.DESCRIPTOR.name):
+                expected = manifest["sources"][Path(module.DESCRIPTOR.name).name]
+                self.assertEqual(hashlib.sha256(module.DESCRIPTOR.serialized_pb).hexdigest(),
+                                 expected["descriptor_sha256"])
+                self.assertTrue(module.DESCRIPTOR.name.startswith("riva/proto/"))
+
+    def test_relocated_message_types_keep_pickle_and_wire_identity(self):
+        values = (cloud.rasr.RecognizeRequest(audio=b"\x00\x01"),
+                  cloud.rtts.SynthesizeSpeechRequest(text="synthetic speech"))
+        for value in values:
+            with self.subTest(message=type(value).__name__):
+                self.assertTrue(type(value).__module__.startswith("riva_proto."))
+                self.assertEqual(pickle.loads(pickle.dumps(value)), value)
+                self.assertEqual(type(value).FromString(value.SerializeToString()), value)
+
+    def test_runtime_does_not_install_unused_sdk_or_generator(self):
+        for package in ("nvidia-riva-client", "websockets", "grpcio-tools"):
+            with self.subTest(package=package), self.assertRaises(PackageNotFoundError):
+                version(package)
 
 
 class ContentTests(unittest.TestCase):
@@ -69,12 +108,20 @@ class ContentTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cloud.Config("synthetic-key-12345", timeout)
 
+    def test_independent_capacity_is_bounded(self):
+        self.assertEqual(cloud.Config("synthetic-key-12345").asr_concurrency, 2)
+        for invalid in [0, 5, True, 1.5, "2"]:
+            for field in ["asr_concurrency", "tts_concurrency"]:
+                with self.subTest(field=field, invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        cloud.Config("synthetic-key-12345", **{field: invalid})
+                    with self.assertRaises(ValueError):
+                        cloud.SpeechService(FakeProvider(), **{field: invalid})
+
     def test_all_final_segments_are_assembled(self):
         self.assertEqual(cloud.transcript_text(response(" Первая часть. ", "", "Вторая часть.")), "Первая часть. Вторая часть.")
         for value in [response(), response("  ")]:
-            with self.assertRaises(cloud.SpeechError) as caught:
-                cloud.transcript_text(value)
-            self.assertEqual(caught.exception.code, "no-speech")
+            self.assertEqual(cloud.transcript_text(value), "")
         with self.assertRaises(cloud.SpeechError):
             cloud.transcript_text(response("x" * (cloud.MAX_TEXT_CHARACTERS + 1)))
 
@@ -105,7 +152,7 @@ class ContentTests(unittest.TestCase):
 class WireTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.provider = FakeProvider()
-        self.service = cloud.SpeechService(self.provider, rpc_timeout=1)
+        self.service = cloud.SpeechService(self.provider, rpc_timeout=1, asr_concurrency=1, tts_concurrency=1)
         self.server = await asyncio.start_server(self.service.handle_client, "127.0.0.1", 0, limit=cloud.MAX_HEADER_BYTES)
         self.port = self.server.sockets[0].getsockname()[1]
         self.writers = []
@@ -124,7 +171,7 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(0.01)
         self.assertEqual(self.service.connections, 0)
-        self.assertIsNone(self.service.owner)
+        self.assertFalse(any(self.service.owners.values()))
 
     async def connect(self):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
@@ -166,6 +213,63 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.type, "transcript")
             self.assertEqual(result.data["language"], "ru")
         self.assertEqual([len(p) for p in self.provider.calls], [6400, 6400])
+
+    async def test_empty_transcript_preserves_no_speech_telemetry_and_connection_reuse(self):
+        reader, writer = await self.connect()
+        self.provider.transcript = ""
+        with self.assertLogs(level="INFO") as captured:
+            await self.start(writer)
+            await self.audio(writer, b"\x01\x00" * 10)
+            await async_write_event(AudioStop().event(), writer)
+            result = await self.event(reader)
+            self.assertEqual(result.type, "transcript")
+            self.assertEqual(result.data, {"text": "", "language": "ru"})
+            # A following request synchronizes after completion and proves that
+            # no-speech released capacity and cleared the previous capture.
+            self.provider.transcript = "Следующая фраза."
+            await self.start(writer)
+            await self.audio(writer, b"\x02\x00" * 12)
+            await async_write_event(AudioStop().event(), writer)
+            result = await self.event(reader)
+            self.assertEqual(result.type, "transcript")
+            self.assertEqual(result.data["text"], "Следующая фраза.")
+            await async_write_event(Describe().event(), writer)
+            self.assertEqual((await self.event(reader)).type, "info")
+        self.assertFalse(any(self.service.owners.values()))
+        self.assertEqual(self.provider.calls, [b"\x01\x00" * 10, b"\x02\x00" * 12])
+        logs = "\n".join(captured.output)
+        self.assertRegex(logs, r"stage=asr outcome=no-speech elapsed_ms=\d+")
+        self.assertRegex(logs, r"stage=asr outcome=ok elapsed_ms=\d+")
+        self.assertNotIn("FCC_CLOUD_SPEECH_FAILURE", logs)
+        self.assertNotIn("Следующая", logs)
+
+    async def test_provider_failures_remain_wyoming_errors(self):
+        for failure, expected in [
+            (cloud.SpeechError("provider-auth"), "provider-auth"),
+            (cloud.SpeechError("timeout"), "timeout"),
+            (cloud.SpeechError("provider-unavailable"), "provider-unavailable"),
+            (TypeError("synthetic malformed provider response"), "provider-unavailable"),
+        ]:
+            with self.subTest(expected=expected, failure=type(failure).__name__):
+                self.provider.error = failure
+                reader, writer = await self.connect()
+                await self.start(writer)
+                await self.audio(writer)
+                await async_write_event(AudioStop().event(), writer)
+                result = await self.event(reader)
+                self.assertEqual(result.type, "error")
+                self.assertEqual(result.data["code"], expected)
+                self.assertIsNone(await self.event(reader))
+                self.assertFalse(any(self.service.owners.values()))
+
+    async def test_no_audio_frames_remain_invalid_audio(self):
+        reader, writer = await self.connect()
+        await self.start(writer)
+        await async_write_event(AudioStop().event(), writer)
+        result = await self.event(reader)
+        self.assertEqual(result.type, "error")
+        self.assertEqual(result.data["code"], "invalid-audio")
+        self.assertFalse(self.provider.calls)
 
     async def test_thirty_seconds_accepted_but_not_one_sample_more(self):
         reader, writer = await self.connect()
@@ -235,7 +339,7 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             await writer.drain()
             self.assertEqual((await self.event(reader)).data["code"], "invalid-event")
 
-    async def test_one_global_capture_and_inference_lease(self):
+    async def test_asr_capacity_is_held_through_capture_and_inference(self):
         reader, writer = await self.connect()
         await self.start(writer)
         other, other_writer = await self.connect()
@@ -262,7 +366,7 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
         await writer.wait_closed()
         await asyncio.wait_for(self.provider.cancelled.wait(), 1)
         await asyncio.sleep(0.02)
-        self.assertIsNone(self.service.owner)
+        self.assertFalse(any(self.service.owners.values()))
 
     async def test_error_details_are_not_logged_or_returned(self):
         self.provider.error = RuntimeError("synthetic-secret-do-not-log")
@@ -316,20 +420,89 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.event(reader)).data["code"], "invalid-text")
         self.assertFalse(self.provider.tts_calls)
 
-    async def test_tts_and_asr_share_busy_lease(self):
+    async def test_tts_does_not_block_asr_but_second_tts_exceeds_its_limit(self):
         self.provider.delay = 0.1
         reader, writer = await self.connect()
         await async_write_event(Synthesize(text="Тест.").event(), writer)
         await asyncio.wait_for(self.provider.started.wait(), 1)
-        for event in [Transcribe(language="ru").event(), Synthesize(text="Другой.").event()]:
-            other, other_writer = await self.connect()
-            await async_write_event(event, other_writer)
-            self.assertEqual((await self.event(other)).data["code"], "busy")
+        other, other_writer = await self.connect()
+        await self.start(other_writer)
+        await self.audio(other_writer)
+        await async_write_event(AudioStop().event(), other_writer)
+        third, third_writer = await self.connect()
+        await async_write_event(Synthesize(text="Другой.").event(), third_writer)
+        self.assertEqual((await self.event(third)).data["code"], "busy")
+        self.assertEqual((await self.event(other)).type, "transcript")
         self.assertEqual((await self.event(reader)).type, "audio-start")
         while (await self.event(reader)).type != "audio-stop":
             pass
-        self.assertFalse(self.provider.calls)
+        self.assertEqual(len(self.provider.calls), 1)
         self.assertEqual(len(self.provider.tts_calls), 1)
+
+    async def test_default_capacity_accepts_two_captures_and_tts_without_crosstalk(self):
+        self.service.limits = {"asr": 2, "tts": 2}
+        first, w1 = await self.connect()
+        second, w2 = await self.connect()
+        await self.start(w1)
+        await self.audio(w1, b"\x01\x00" * 10)
+        await self.start(w2)
+        await self.audio(w2, b"\x02\x00" * 10)
+        # Synchronize with the server after both captures, without finishing either.
+        for _ in range(100):
+            if len(self.service.owners["asr"]) == 2:
+                break
+            await asyncio.sleep(0.005)
+        third, w3 = await self.connect()
+        await async_write_event(Transcribe(language="ru").event(), w3)
+        self.assertEqual((await self.event(third)).data["code"], "busy")
+        speech, ws = await self.connect()
+        await async_write_event(Synthesize(text="Во время записи.").event(), ws)
+        self.assertEqual((await self.event(speech)).type, "audio-start")
+        while (await self.event(speech)).type != "audio-stop":
+            pass
+        # Disconnect only the first capture; the second must retain its own bytes.
+        w1.close()
+        await w1.wait_closed()
+        await async_write_event(AudioStop().event(), w2)
+        self.assertEqual((await self.event(second)).type, "transcript")
+        self.assertEqual(self.provider.calls, [b"\x02\x00" * 10])
+
+    async def test_tts_disconnect_cancels_rpc_and_capacity_can_be_reused(self):
+        self.provider.delay = 10
+        reader, writer = await self.connect()
+        await async_write_event(Synthesize(text="Тест.").event(), writer)
+        await asyncio.wait_for(self.provider.started.wait(), 1)
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.wait_for(self.provider.cancelled.wait(), 1)
+        for _ in range(100):
+            if not self.service.owners["tts"]:
+                break
+            await asyncio.sleep(0.005)
+        self.assertFalse(self.service.owners["tts"])
+        self.provider.delay = 0
+        next_reader, next_writer = await self.connect()
+        await async_write_event(Synthesize(text="Следующий.").event(), next_writer)
+        self.assertEqual((await self.event(next_reader)).type, "audio-start")
+        while (await self.event(next_reader)).type != "audio-stop":
+            pass
+
+    async def test_stage_telemetry_is_content_free_and_reports_success_and_failure(self):
+        reader, writer = await self.connect()
+        with self.assertLogs(level="INFO") as captured:
+            await self.start(writer)
+            await self.audio(writer)
+            await async_write_event(AudioStop().event(), writer)
+            self.assertEqual((await self.event(reader)).type, "transcript")
+            self.provider.error = RuntimeError("private-provider-secret")
+            await async_write_event(Synthesize(text="private-household-speech").event(), writer)
+            self.assertEqual((await self.event(reader)).type, "error")
+        logs = "\n".join(captured.output)
+        self.assertRegex(logs, r"stage=capture outcome=ok elapsed_ms=\d+")
+        self.assertRegex(logs, r"stage=asr outcome=ok elapsed_ms=\d+")
+        self.assertRegex(logs, r"stage=tts outcome=provider-unavailable elapsed_ms=\d+")
+        self.assertNotIn("private-", logs)
+        self.assertNotIn("Синтетическая", logs)
 
     async def test_invalid_provider_pcm_fails_before_audio_start(self):
         for pcm in [b"", b"x", b"\0" * (cloud.MAX_TTS_AUDIO_BYTES + 2)]:
@@ -348,6 +521,7 @@ class GrpcTests(unittest.IsolatedAsyncioTestCase):
         self.channels = []
         self.delay = 0
         self.failure = None
+        self.asr_response = response("Один.", "Два.")
         self.tts_audio = b"\0" * 22050
         outer = self
 
@@ -357,7 +531,7 @@ class GrpcTests(unittest.IsolatedAsyncioTestCase):
                 if outer.failure:
                     await context.abort(outer.failure, "synthetic-private-upstream-detail")
                 await asyncio.sleep(outer.delay)
-                return response("Один.", "Два.")
+                return outer.asr_response
 
         class TtsServicer(cloud.rtts_grpc.RivaSpeechSynthesisServicer):
             async def Synthesize(self, request, context):
@@ -393,6 +567,11 @@ class GrpcTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["authorization"], "Bearer synthetic-key-12345")
         self.assertGreater(remaining, 0)
         self.assertLessEqual(remaining, 1.1)
+
+    async def test_completed_grpc_empty_results_are_valid_empty_transcripts(self):
+        for value in [response(), response(""), response(" \n ")]:
+            self.asr_response = value
+            self.assertEqual(await self.provider.transcribe(b"\0" * 320), "")
 
     def runtime_channel(self, target, credentials, **kwargs):
         self.assertEqual(target, "grpc.nvcf.nvidia.com:443")

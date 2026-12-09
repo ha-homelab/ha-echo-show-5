@@ -33,7 +33,7 @@ class Timers {
 function harness(config = CONFIG) {
   const timers = new Timers();
   const native = [], requests = [], sockets = [], displayed = [], cameraSeconds = [];
-  let clocks = 0, displayAvailable = true, displayResult = true;
+  let clocks = 0, displayAvailable = true, displayResult = true, roomIsOpen = false;
   class Socket {
     constructor(url) { this.url = url; this.sent = []; this.closed = false; sockets.push(this); }
     send(raw) { this.sent.push(JSON.parse(raw)); }
@@ -45,6 +45,7 @@ function harness(config = CONFIG) {
     config, origin: "https://ha.example.invalid", WebSocket: Socket,
     now: () => timers.time, wallNow: () => 1800000000 + timers.time / 1000, setTimeout: timers.set, clearTimeout: timers.clear,
     requestNative(raw) { native.push(JSON.parse(raw)); },
+    roomOpen() { return roomIsOpen; },
     display() { return displayAvailable ? { showCamera(role, seconds) {
       displayed.push(role); cameraSeconds.push(seconds); return displayResult;
     }, showClock() { clocks += 1; } } : undefined; },
@@ -67,6 +68,7 @@ function harness(config = CONFIG) {
     socket.message({ type: "event", id: sub.id, event: { topic, payload, retain } });
   }
   return { adapter, timers, native, requests, sockets, displayed, cameraSeconds, token, ready, event,
+    setRoomOpen(value) { roomIsOpen = value; },
     clocks: () => clocks, setDisplay: value => { displayAvailable = value; }, setDisplayResult: value => { displayResult = value; } };
 }
 
@@ -84,6 +86,125 @@ test("configuration limits camera entities and exact topics/matchers", () => {
   }
   assert.throws(() => configuration({ cameras: { other: { entityId: "camera.front" } } }));
   assert.throws(() => configuration({ cameras: { front: { entityId: "https://foreign.invalid" } } }));
+});
+
+const ROOM_CONFIG = { ...CONFIG, remoteTarget: "show_one", room: {
+  actions: [{ id: "home", label: "Clock", script: "script.show_one_room_home" }],
+  status: [{ entityId: "sensor.temperature", label: "Room" }],
+  dismissScript: "script.show_one_room_dismiss"
+} };
+
+test("room state reads and actions use configured entities and fixed empty-body scripts", async () => {
+  const h = harness(ROOM_CONFIG);
+  await assert.rejects(h.adapter.fetchRoomState("sensor.secret"), /room_entity_not_allowed/);
+  await assert.rejects(h.adapter.runRoomAction("restart"), /room_action_not_allowed/);
+  assert.equal(h.requests.length, 0);
+  const state = h.adapter.fetchRoomState("sensor.temperature"); h.token(); await flush();
+  assert.equal(h.requests[0].url, "https://ha.example.invalid/api/states/sensor.temperature");
+  assert.equal(h.requests[0].options.cache, "no-store");
+  h.requests[0].resolve(new Response(JSON.stringify({ entity_id: "sensor.temperature", state: "21", attributes: {} }), { headers: { "Content-Type": "application/json" } }));
+  assert.equal((await state).state, "21");
+  const action = h.adapter.runRoomAction("home"); await flush();
+  assert.equal(h.requests[1].url, "https://ha.example.invalid/api/services/script/show_one_room_home");
+  assert.equal(h.requests[1].options.method, "POST"); assert.equal(h.requests[1].options.body, "{}");
+  h.requests[1].resolve(new Response("[]", { headers: { "Content-Type": "application/json" } }));
+  assert.equal(await action, true);
+});
+
+test("room rejects mismatched and oversized state bodies; failed commands are not retried", async () => {
+  const h = harness(ROOM_CONFIG);
+  const a = h.adapter.fetchRoomState("sensor.temperature"); h.token(); await flush();
+  h.requests[0].resolve(new Response(JSON.stringify({ entity_id: "sensor.other", state: "21" }), { headers: { "Content-Type": "application/json" } }));
+  await assert.rejects(a, /room_response_invalid/);
+  const b = h.adapter.fetchRoomState("sensor.temperature"); await flush();
+  h.requests[1].resolve(new Response(" ".repeat(65537), { headers: { "Content-Type": "application/json" } }));
+  await assert.rejects(b, /room_request_failed/);
+  const c = h.adapter.runRoomAction("home"); await flush();
+  h.requests[2].resolve(new Response("private failure", { status: 500 }));
+  await assert.rejects(c, /room_request_failed/);
+  await h.timers.tick(30000); assert.equal(h.requests.length, 3);
+});
+
+test("room reads have independent diagnostics, a hard timeout, and stop when hidden", async () => {
+  const h = harness(ROOM_CONFIG);
+  const pending = h.adapter.fetchRoomState("sensor.temperature"); h.token(); await flush();
+  assert.equal(h.adapter.status().inFlightSnapshots, 0);
+  assert.equal(h.adapter.status().inFlightRoomRequests, 1);
+  const rejected = assert.rejects(pending, /room_request_failed/);
+  await h.timers.tick(10000); await rejected;
+  assert.equal(h.requests[0].options.signal.aborted, true);
+  assert.equal(h.adapter.status().inFlightRoomRequests, 0);
+  const second = h.adapter.fetchRoomState("sensor.temperature"); await flush();
+  h.adapter.setHidden(true); await assert.rejects(second, /room_request_failed/);
+  assert.equal(h.requests[1].options.signal.aborted, true);
+  await assert.rejects(h.adapter.runRoomAction("home"), /inactive/);
+});
+
+test("a dispatched room command survives app-launch hiding and gets the real result without replay", async () => {
+  const h = harness(ROOM_CONFIG), pending = h.adapter.runRoomAction("home");
+  h.token(); await flush(); assert.equal(h.requests.length, 1);
+  h.adapter.setHidden(true); await h.timers.tick(12000);
+  assert.equal(h.requests[0].options.signal.aborted, false);
+  assert.equal(h.adapter.status().inFlightRoomRequests, 1);
+  h.adapter.setHidden(false); await flush(); assert.equal(h.requests.length, 1);
+  h.requests[0].resolve(new Response("[]", { headers: { "Content-Type": "application/json" } }));
+  assert.equal(await pending, true);
+  assert.equal(h.adapter.status().inFlightRoomRequests, 0);
+});
+
+test("hiding before room command auth completes prevents later dispatch", async () => {
+  const h = harness(ROOM_CONFIG), pending = h.adapter.runRoomAction("home");
+  h.adapter.setHidden(true); await assert.rejects(pending, /room_request_failed/);
+  h.token(); await flush(); assert.equal(h.requests.length, 0);
+  h.adapter.setHidden(false); await flush(); assert.equal(h.requests.length, 0);
+});
+
+test("hidden dispatched commands retain their deadline and destruction still aborts them", async () => {
+  const h = harness(ROOM_CONFIG), pending = h.adapter.runRoomAction("home");
+  h.token(); await flush(); h.adapter.setHidden(true);
+  const rejected = assert.rejects(pending, /room_request_failed/);
+  await h.timers.tick(89999); assert.equal(h.requests[0].options.signal.aborted, false);
+  await h.timers.tick(1); await rejected; assert.equal(h.requests[0].options.signal.aborted, true);
+  const second = harness(ROOM_CONFIG), other = second.adapter.runRoomAction("home");
+  second.token(); await flush(); second.adapter.destroy();
+  await assert.rejects(other, /room_request_failed/);
+  assert.equal(second.requests[0].options.signal.aborted, true);
+  assert.equal(second.requests.length, 1);
+});
+
+test("motion verifies fresh idle room ownership, coalesces bursts and rejects busy or delayed results", async () => {
+  const h = harness({ ...ROOM_CONFIG, room: { ...ROOM_CONFIG.room, sessionEntity: "sensor.room_session" } });
+  const socket = await h.ready();
+  h.event(socket, "test/front", "motion"); h.event(socket, "test/porch", '{"name":"Porch"}');
+  await flush(); assert.equal(h.requests.length, 1); assert.deepEqual(h.displayed, []);
+  h.requests[0].resolve(new Response(JSON.stringify({ entity_id: "sensor.room_session", state: "phone", attributes: { busy: true } }), { headers: { "Content-Type": "application/json" } }));
+  await flush(); assert.deepEqual(h.displayed, []);
+  await h.timers.tick(5000); h.event(socket, "test/front", "motion"); await flush();
+  h.requests[1].resolve(new Response(JSON.stringify({ entity_id: "sensor.room_session", state: "idle", attributes: { busy: false } }), { headers: { "Content-Type": "application/json" } }));
+  await flush(); assert.deepEqual(h.displayed, ["front"]);
+  await h.timers.tick(5000); h.event(socket, "test/front", "motion"); await flush();
+  await h.timers.tick(5001);
+  h.requests[2].resolve(new Response(JSON.stringify({ entity_id: "sensor.room_session", state: "idle", attributes: { busy: false } }), { headers: { "Content-Type": "application/json" } }));
+  await flush(); assert.deepEqual(h.displayed, ["front"], "slow old motion never replays");
+});
+
+test("an open room menu suppresses motion both before and during its ownership check", async () => {
+  const h = harness({ ...ROOM_CONFIG, room: { ...ROOM_CONFIG.room, sessionEntity: "sensor.room_session" } });
+  const socket = await h.ready(); h.setRoomOpen(true);
+  h.event(socket, "test/front", "motion"); await flush(); assert.equal(h.requests.length, 0);
+  h.setRoomOpen(false); h.event(socket, "test/front", "motion"); await flush();
+  h.setRoomOpen(true);
+  h.requests[0].resolve(new Response(JSON.stringify({ entity_id: "sensor.room_session", state: "idle", attributes: { busy: false } }), { headers: { "Content-Type": "application/json" } }));
+  await flush(); assert.deepEqual(h.displayed, []);
+});
+
+test("a slow fixed room action has ninety seconds to finish without premature failure or duplicate dispatch", async () => {
+  const h = harness(ROOM_CONFIG), action = h.adapter.runRoomAction("home");
+  h.token(); await flush(); await h.timers.tick(30000);
+  assert.equal(h.adapter.status().inFlightRoomRequests, 1);
+  assert.equal(h.requests.length, 1);
+  h.requests[0].resolve(new Response("[]", { headers: { "Content-Type": "application/json" } }));
+  assert.equal(await action, true);
 });
 
 test("native authentication is coalesced, in memory and bounded; unsolicited callbacks ignored", async () => {
@@ -320,6 +441,76 @@ test("subscription permission failure closes all subscriptions and blocks reconn
   assert.ok(!JSON.stringify(h.adapter.status()).includes("private"));
 });
 
+test("HA startup unknown_command retries subscriptions and becomes ready when MQTT loads", async () => {
+  const h = harness(); h.adapter.start(); h.token(); await flush();
+  const first = h.sockets[0]; first.message({ type: "auth_ok" });
+  const sub = first.sent.find(item => item.type === "mqtt/subscribe");
+  const clocks = h.clocks();
+  first.message({ type: "result", id: sub.id, success: false,
+    error: { code: "unknown_command", message: "private startup diagnostics" } });
+  assert.equal(h.adapter.status().connection, "reconnecting");
+  assert.equal(h.adapter.status().lastError, "subscription_unavailable");
+  assert.equal(h.adapter.status().subscriptions, 0);
+  assert.equal(first.closed, true);
+  assert.equal(h.clocks(), clocks + 1);
+  assert.ok(!JSON.stringify(h.adapter.status()).includes("private"));
+  await h.timers.tick(999); assert.equal(h.sockets.length, 1);
+  await h.timers.tick(1); assert.equal(h.sockets.length, 2);
+  const second = h.sockets[1]; second.message({ type: "auth_ok" });
+  const retry = second.sent.filter(item => item.type === "mqtt/subscribe");
+  assert.deepEqual(retry.map(item => item.topic), ["test/front", "test/porch"]);
+  assert.equal(h.adapter.status().connection, "subscribing");
+  retry.forEach(item => second.message({ type: "result", id: item.id, success: true }));
+  assert.equal(h.adapter.status().connection, "ready");
+  assert.equal(h.adapter.status().lastError, null);
+  h.event(second, "test/front", "motion"); assert.deepEqual(h.displayed, ["front"]);
+  assert.deepEqual(h.native, [{ force: false }], "availability retry reuses the valid token");
+  second.disconnect();
+  await h.timers.tick(999); assert.equal(h.sockets.length, 2);
+  await h.timers.tick(1); assert.equal(h.sockets.length, 3, "full readiness resets backoff");
+  h.adapter.destroy();
+});
+
+test("persistent unknown_command uses capped exponential backoff and stops while hidden", async () => {
+  const h = harness(); h.adapter.start(); h.token(); await flush();
+  for (const delay of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
+    const socket = h.sockets.at(-1); socket.message({ type: "auth_ok" });
+    const sub = socket.sent.find(item => item.type === "mqtt/subscribe");
+    socket.message({ type: "result", id: sub.id, success: false, error: { code: "unknown_command" } });
+    assert.equal(h.adapter.status().lastError, "subscription_unavailable");
+    const count = h.sockets.length;
+    await h.timers.tick(delay - 1); assert.equal(h.sockets.length, count);
+    await h.timers.tick(1); assert.equal(h.sockets.length, count + 1);
+  }
+  h.adapter.setHidden(true);
+  const count = h.sockets.length;
+  await h.timers.tick(60000); assert.equal(h.sockets.length, count);
+  h.adapter.destroy();
+});
+
+test("other and malformed subscription failures never become availability retries", async () => {
+  const errors = [null, "unknown_command", ["unknown_command"], {},
+    { code: "UNKNOWN_COMMAND" }, { code: "unauthorized" }, { code: "forbidden" },
+    { code: "not_found" }, { code: "unknown_error" }, { code: "timeout" }];
+  const results = errors.map(error => ({ success: false, error }));
+  results.push({ error: { code: "unknown_command" } },
+    { success: "false", error: { code: "unknown_command" } });
+  for (const result of results) {
+    const h = harness(); h.adapter.start(); h.token(); await flush();
+    const socket = h.sockets[0]; socket.message({ type: "auth_ok" });
+    const sub = socket.sent.find(item => item.type === "mqtt/subscribe");
+    socket.message({ type: "result", id: sub.id, ...result });
+    assert.equal(h.adapter.status().connection, "forbidden");
+    assert.equal(h.adapter.status().lastError, "subscription_forbidden");
+    assert.equal(h.adapter.status().subscriptions, 0);
+    assert.equal(socket.closed, true);
+    await h.timers.tick(60000); assert.equal(h.sockets.length, 1);
+    h.adapter.setHidden(true); h.adapter.setHidden(false); await flush();
+    assert.equal(h.sockets.length, 1);
+    h.adapter.destroy();
+  }
+});
+
 test("disconnect reconnects with exponential delay and ignores obsolete socket callbacks", async () => {
   const h = harness(); const first = await h.ready(); const oldMessage = first.onmessage;
   first.disconnect(); assert.equal(h.adapter.status().connection, "reconnecting");
@@ -422,7 +613,7 @@ test("browser entrypoint installs the exact native callback and exposes media/st
     fetch() { return Promise.resolve(image()); }, WebSocket: class {}, URL, Set, Map, Blob, AbortController,
     performance: { now: () => timers.time }, setTimeout: timers.set, clearTimeout: timers.clear };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../auth.js"), "utf8"), context);
-  assert.deepEqual(Object.keys(context.Show5Auth).sort(), ["fetchSnapshot", "startVideo", "status"]);
+  assert.deepEqual(Object.keys(context.Show5Auth).sort(), ["fetchRoomState", "fetchSnapshot", "runRoomAction", "startVideo", "status"]);
   assert.equal(typeof context.externalAuthSetToken, "function");
   const result = context.Show5Auth.fetchSnapshot("camera.front");
   assert.deepEqual(native, [{ force: false }]);
@@ -594,6 +785,38 @@ test("remote and motion wait for every subscription acknowledgement in any order
     assert.equal(h.adapter.status().subscriptions, 3);
     remote(socket, command(h)); assert.deepEqual(h.displayed, ["front"]);
   }
+});
+
+test("unknown_command drops partial remote and motion subscriptions without replay or partial controls", async () => {
+  const h = harness(REMOTE_CONFIG); h.adapter.start(); h.token(); await flush();
+  const first = h.sockets[0]; first.message({ type: "auth_ok" });
+  const firstCallback = first.onmessage;
+  const subs = first.sent.filter(item => ["mqtt/subscribe", "subscribe_events"].includes(item.type));
+  first.message({ type: "result", id: subs[0].id, success: true });
+  first.message({ type: "result", id: subs[2].id, success: true });
+  assert.equal(h.adapter.status().subscriptions, 2);
+  remote(first, command(h)); h.event(first, "test/front", "motion");
+  assert.deepEqual(h.displayed, []); assert.equal(acknowledgements(first).length, 0);
+  first.message({ type: "result", id: subs[1].id, success: false, error: { code: "unknown_command" } });
+  assert.equal(first.closed, true); assert.equal(h.adapter.status().subscriptions, 0);
+  assert.equal(h.adapter.status().connection, "reconnecting");
+  firstCallback({ data: JSON.stringify({ type: "event", id: subs[2].id,
+    event: { event_type: "show5_remote_display", data: command(h) } }) });
+  firstCallback({ data: JSON.stringify({ type: "result", id: subs[1].id, success: true }) });
+  assert.deepEqual(h.displayed, []);
+  await h.timers.tick(1000);
+  const second = h.sockets[1]; second.message({ type: "auth_ok" });
+  const retry = second.sent.filter(item => ["mqtt/subscribe", "subscribe_events"].includes(item.type));
+  assert.equal(retry.length, 3);
+  retry.slice(0, 2).forEach(item => second.message({ type: "result", id: item.id, success: true }));
+  h.event(second, "test/front", "motion"); remote(second, command(h));
+  assert.deepEqual(h.displayed, []); assert.equal(acknowledgements(second).length, 0);
+  second.message({ type: "result", id: retry[2].id, success: true });
+  assert.equal(h.adapter.status().connection, "ready");
+  assert.deepEqual(h.displayed, [], "events seen before readiness were not replayed");
+  remote(second, command(h)); assert.deepEqual(h.displayed, ["front"]);
+  assert.equal(acknowledgements(second).length, 1);
+  h.adapter.destroy();
 });
 
 test("remote rejects wrong target, stale/far-future data, unconfigured roles and malformed commands", async () => {

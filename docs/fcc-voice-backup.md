@@ -1,10 +1,89 @@
 # FCC backup and Homeway switching
 
-**FCC (`fcc-claude`) is the Homeway backup, with its own cloud audio path.** Home Assistant supports keeping both assistants connected. The FCC gateway, conversation bridge and cloud audio adapter run as three small services on the designated worker. Local Whisper/Piper remain stopped and excluded from the active deployment.
+**FCC (`fcc-claude`) is the Homeway backup, with its own cloud audio path.** Home Assistant supports keeping both assistants connected. The FCC gateway, conversation bridge and cloud audio adapter run as three small services on the designated worker. The original FCC deployment excluded local Whisper/Piper; the later local-dialogue option below reuses a separately deployed Piper service.
+
+## Local dialogue and Russian speech on both Shows
+
+**Deployment update, October 14, 2026 PDT:** both Shows now select
+**Local Russian Home** with the female Russian voice **Irina**. The first Show
+initially switched from **FCC Russian Backup** using Denis. During the later
+female-voice rollout, the Echo Dot work updated the shared TTS service and
+pipeline to Irina; this Show rollout then changed only the second Show's
+Assistant selector from **FCC Russian Backup** to **Local Russian Home**.
+HA's global preferred pipeline, other satellite selectors, the Shows' wake-word
+models and thresholds, and screen settings were preserved. No firmware, APK,
+or on-device model installation was required.
+
+This pipeline uses:
+
+- **Recognition:** FCC Cloud Speech, NVIDIA Parakeet multilingual ASR, Russian.
+  Input audio still goes to the cloud speech provider.
+- **Dialogue and household tools:** local Ollama on the NUC, the
+  `echomuse-home:4b` model based on `qwen3:4b-instruct` (Q4_K_M).
+- **Speech:** local Piper, `piper-ru-irina`, through the existing
+  **Local Russian Speech** integration.
+- **Common state questions:** HA's native intents first, including the
+  installed `EchoMuseGetState` handler, avoiding an LLM round trip.
+
+The model, tool permissions, infrastructure and current latency limitations
+are maintained in the [EchoMuse home-control guide](https://github.com/ha-homelab/ha-echomuse/blob/main/docs/home-control.md).
+This is not a fully offline voice pipeline: local dialogue and synthesis do
+not replace cloud recognition. There is no automatic cloud-LLM fallback for
+household requests in this pipeline.
+
+To repeat the switch, identify the physical device by its complete USB serial
+and match its VACA device in HA. Save that device's current **Assistant** value,
+verify that **Local Russian Home** is available, and select it only on the
+intended device. Restore the saved value to roll back. Before the female-voice
+rollout the first Show already selected **Local Russian Home**, and the second
+selected **FCC Russian Backup**. The previous value on a Dot is not necessarily
+the correct Show rollback. Restoring a selector does not restore an earlier
+voice inside a shared pipeline: a Denis/Irina service rollback must be
+coordinated with the shared TTS owner. Do not change HA's preferred assistant
+to perform a single-device switch.
+
+The existing `voice_pipeline.py` CLI currently supports the two named backends
+`homeway` and `fcc`; it has not been extended for this third option. Use HA's
+Assistant selector rather than relabeling the local model as an FCC backend.
+The EchoMuse controller's `EM_TTS_WAIT_TIMEOUT=120` setting applies to Dots using
+that controller, not to VACA. It was not copied to the Show; long model queries
+still need separate end-to-end validation on VACA.
+
+Initial first-Show acceptance with Denis, before the female-voice rollout:
+
+- A read-only power question used the native intent and produced downloaded
+  Russian speech in **3.549 seconds** from text submission.
+- A synthetic spoken arithmetic question completed **recognition → local
+  model → Piper**, returning the correct Russian answer with downloaded audio
+  in **8.642 seconds**, including **1.710 seconds** of input audio upload.
+- A short announcement through the Show's actual satellite service completed
+  successfully and returned it to idle. USB logs confirmed audio start, audio
+  stop and normal completion of the device playback pipeline. Its microphone
+  permission and active, unsilenced 16 kHz mono capture were checked through
+  trusted USB.
+
+The subsequent **Irina rollout passed on both Shows**: both selectors read
+**Local Russian Home**, whose TTS voice read `piper-ru-irina`. Sequential,
+read-only power questions in the two Show device contexts produced valid
+downloaded speech in **2.470 seconds** and **0.166 seconds** respectively;
+the second identical request reused cached speech, so those numbers are not
+independent uncached synthesis benchmarks. Each Show then completed a short
+announcement through its own satellite service and returned to idle. The
+tests were sequential to respect the shared TTS service's single active
+request and one queued request limit. Device-side wake-word choices,
+thresholds and screen settings remained unchanged.
+
+These timings are single service-level trials, not physical microphone-to-
+speaker latency measurements. The operator could not perform an attended test;
+fresh wake-word and audible-response acceptance on the Show remains pending.
+Device identifiers, exact pipeline IDs,
+the previous selection and verification evidence are stored privately.
+
+## Original FCC deployment
 
 **Deployment update, October 3, 2026 PDT:** the operator requested promotion after
 reporting that the Homeway monthly allowance was exhausted. **FCC Russian Backup**
-is now HA's preferred pipeline and the explicit selection for both assistant slots
+became HA's preferred pipeline and the explicit selection for both assistant slots
 of two converted Dot 2 units and the reachable VACA Show. The existing name was
 retained. One unavailable restored Show selector was excluded and must be checked
 after reconnection. Homeway remains registered for manual rollback. The guarded
@@ -67,10 +146,10 @@ This route is text-only and currently has zero prompt/completion price. Its prov
 
 ## Deploy and recover the FCC services
 
-Implementation lives in [`integrations/fcc-voice-backup/`](../integrations/fcc-voice-backup/): the conversation bridge, cloud-audio adapter, pinned dependencies/images, `k8s/gateway.yaml`, `k8s/bridge.yaml`, `k8s/cloud-speech.yaml` and optional network policies. No speech model download, local Whisper/Piper deployment or model PVC is required for this active scope. The operator maintains the reviewed placement and recovery copy with the deployment configuration.
+Implementation lives in [`integrations/fcc-voice-backup/`](../integrations/fcc-voice-backup/): the conversation bridge, cloud-audio adapter, pinned dependencies/images, `k8s/gateway.yaml`, `k8s/bridge.yaml`, `k8s/cloud-speech.yaml` and ingress policies. No speech model download, local Whisper/Piper deployment or model PVC is required for this active scope. The operator maintains the reviewed placement and recovery copy with the deployment configuration.
 
 ```bash
-docker build -t fcc-voice-bridge:0.1.1 integrations/fcc-voice-backup
+docker build -t fcc-voice-bridge:0.1.4 integrations/fcc-voice-backup
 ```
 
 The bridge manifest uses `imagePullPolicy: Never`. Import the image into the selected node's Kubernetes/containerd image store, or deliberately use a private-registry immutable digest and corresponding pull policy. Workstation/NAS Docker storage is separate from k3s/containerd. Keep scheduling pinned to the node with the imported image.
@@ -89,9 +168,36 @@ kubectl -n homeassistant create secret generic fcc-voice-credentials \
 
 Preserve existing credentials during recovery. The gateway reads both; the bridge mounts only the proxy token. The pinned FCC gateway uses Bearer authentication and empty `MODEL_FALLBACKS`. The bridge accepts explicit FCC OpenRouter `:free` IDs; that suffix is not a billing guarantee. The existing shared FCC deployment is untouched. Cloud speech has a separate `fcc-cloud-speech-credentials` Secret containing only the existing NVIDIA key; see the cloud-audio guide for its image and credential mount.
 
-Apply only the reviewed gateway, bridge, cloud-audio service and accepted gateway-ingress policy with your private scheduling overlay. TCP readiness proves a listening process, not provider quota or complete voice capability. In HA, register the bridge through **Settings → Devices & services → Add integration → Wyoming Protocol**, host `fcc-voice-bridge.homeassistant.svc.cluster.local`, port `10400`. Register `fcc-cloud-speech.homeassistant.svc.cluster.local:10500` as a second Wyoming integration for FCC STT/TTS. HA outside the cluster needs private reachable addresses. The Echo connects to HA, not to cluster DNS directly. Neither registration requires restarting HA.
+Apply only the reviewed gateway, bridge, cloud-audio service and gateway-ingress policy with your private scheduling overlay. Read the ingress requirements below before applying either Wyoming manifest. TCP readiness proves a listening process, not provider quota or complete voice capability. In HA, register the bridge through **Settings → Devices & services → Add integration → Wyoming Protocol**, host `fcc-voice-bridge.homeassistant.svc.cluster.local`, port `10400`. Register `fcc-cloud-speech.homeassistant.svc.cluster.local:10500` as a second Wyoming integration for FCC STT/TTS. HA outside the cluster needs private reachable addresses. The Echo connects to HA, not to cluster DNS directly. Neither registration requires restarting HA.
 
-All services are internal ClusterIP. Wyoming is unauthenticated. The gateway ingress policy was verified to allow bridge pods and deny an unrelated ordinary pod; missing proxy credentials were rejected. The optional bridge policy blocked the actual HA host-network path despite exact-source exceptions and is not deployed. Therefore the conversation and audio Wyoming listeners trust cluster clients and are not claimed to be network-isolated. Do not blindly apply `network-policy.yaml` in full or reintroduce a rejected bridge policy during recovery. No public Ingress or NodePort is required.
+### Wyoming ingress requirements
+
+Each Wyoming manifest includes an ingress NetworkPolicy and an internal
+ClusterIP Service. The default policy allows only same-namespace HA Pods
+with both Home Assistant labels shown in the policy, on the matching Wyoming
+port. It requires a CNI that enforces NetworkPolicy. The gateway has a separate
+bridge-only policy and Bearer authentication. Keep these services behind
+private networking without public listeners or proxies.
+
+For a host-network HA installation, replace the default ingress peer in
+each policy with a private overlay that allows the exact source address
+seen by the destination at policy evaluation (IPv4 /32 or IPv6 /128).
+The effective address can differ from the node LAN address because of
+routing or source NAT. The rule trusts the node source and Kubernetes may
+exempt traffic from the destination node. Wyoming itself has no client
+authentication.
+
+Before applying, verify the deployment context, client labels or effective
+source address, and all other policies selecting the two Pods. NetworkPolicy
+allows are additive. Apply the reviewed policies and allow the CNI to converge.
+Verify that HA can connect and that unrelated Pods are denied through both
+Service and Pod addresses. Repeat those checks after HA moves or networking
+changes. Keep the previous reviewed policy available for rollback. If HA
+cannot be allowed without giving unrelated clients access, keep the listener
+isolated while arranging a distinct trusted network path.
+
+Thanks to **Ankush Kumar Mohapatra** for discovering and reporting the Wyoming ingress
+isolation gap in the original deployment examples.
 
 ## Switch one or several satellites
 

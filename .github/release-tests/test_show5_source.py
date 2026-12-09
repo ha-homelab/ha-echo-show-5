@@ -30,6 +30,11 @@ class SourceDistributionTests(unittest.TestCase):
             shutil.copyfile(ROOT / name, target)
         shutil.copytree(ROOT / "scripts", self.root / "scripts", dirs_exist_ok=True)
         self.command("git", "init", "-q")
+        # Short-lived fixtures must not leave a background Git writer racing
+        # TemporaryDirectory cleanup after their foreground commands finish.
+        self.command("git", "config", "gc.auto", "0")
+        self.command("git", "config", "gc.autoDetach", "false")
+        self.command("git", "config", "maintenance.auto", "false")
         self.command("git", "add", ".")
         self.command(
             "git",
@@ -44,6 +49,7 @@ class SourceDistributionTests(unittest.TestCase):
             "Synthetic source snapshot",
         )
         self.policy = json.loads((self.root / ".release-policy.json").read_text())
+        self.base_version = version_plan.read_base_version(ROOT, self.policy)
 
     def command(self, *args):
         return subprocess.check_output(
@@ -52,7 +58,7 @@ class SourceDistributionTests(unittest.TestCase):
 
     def freeze(self, channel):
         plan = version_plan.create_plan(
-            "0.1.0",
+            self.base_version,
             channel,
             7,
             self.command("git", "rev-parse", "HEAD").strip(),
@@ -76,12 +82,12 @@ class SourceDistributionTests(unittest.TestCase):
             "integrations/show5-intercom/custom_components/show5_intercom/manifest.json",
         ]
         before = {name: (self.root / name).read_bytes() for name in independent}
-        for channel, expected in (("beta", "0.1.0-beta.7"), ("rc", "0.1.0")):
+        for channel, expected in (("beta", f"{self.base_version}-beta.7"), ("rc", self.base_version)):
             with self.subTest(channel=channel):
-                (self.root / "SOURCE_VERSION").write_text("0.1.0\n")
+                (self.root / "SOURCE_VERSION").write_text(self.base_version + "\n")
                 plan = self.freeze(channel)
                 output = self.root / channel
-                archive = package_source.build(self.root, "0.1.0", channel, output)
+                archive = package_source.build(self.root, self.base_version, channel, output)
                 with tarfile.open(archive) as package:
                     self.assertEqual(
                         package.extractfile("ha-echo-show-5/SOURCE_VERSION")
@@ -110,8 +116,37 @@ class SourceDistributionTests(unittest.TestCase):
 
     def test_actual_extracted_sources_and_browser_resources_pass(self):
         self.freeze("rc")
-        archive = package_source.build(self.root, "0.1.0", "rc", self.root / "output")
+        archive = package_source.build(self.root, self.base_version, "rc", self.root / "output")
         package_source.verify(archive, self.root)
+
+    def test_extracted_documentation_is_complete_without_git(self):
+        self.freeze("beta")
+        archive = package_source.build(self.root, self.base_version, "beta", self.root / "docs-output")
+        installed = package_source.unpack(archive, self.root, self.root / "docs-unpacked")
+        command = [sys.executable, "scripts/check_docs.py", "--inventory"]
+        result = subprocess.run(command, cwd=installed, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # Catch an omitted full-size target even when its linked preview exists.
+        (installed / "docs/assets/clock-screenshot.jpg").unlink()
+        result = subprocess.run(command, cwd=installed, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("clock-screenshot.jpg", result.stdout)
+
+    def test_native_overlay_inputs_are_in_distribution(self):
+        names = set(package_source.inventory(ROOT))
+        required = set()
+        for relative in (
+            "integrations/vaca-announce/src",
+            "integrations/vaca-wake-audio/src",
+            "integrations/vaca-voice-feedback/src",
+            "integrations/vaca-nearest/src",
+            "integrations/show5-sip/vaca-bridge/src",
+        ):
+            for path in (ROOT / relative).rglob("*"):
+                if path.is_file() and path.suffix in {".kt", ".java", ".py", ".txt", ".go"}:
+                    required.add(path.relative_to(ROOT).as_posix())
+        self.assertTrue(required)
+        self.assertFalse(required - names, f"Missing native overlay inputs: {sorted(required - names)}")
 
     def test_archive_is_reproducible_and_excludes_local_state(self):
         self.freeze("beta")
@@ -119,8 +154,8 @@ class SourceDistributionTests(unittest.TestCase):
         (self.root / "private/example.local.json").write_text(
             '{"synthetic":"do not package"}'
         )
-        first = package_source.build(self.root, "0.1.0", "beta", self.root / "first")
-        second = package_source.build(self.root, "0.1.0", "beta", self.root / "second")
+        first = package_source.build(self.root, self.base_version, "beta", self.root / "first")
+        second = package_source.build(self.root, self.base_version, "beta", self.root / "second")
         self.assertEqual(first.read_bytes(), second.read_bytes())
         with tarfile.open(first) as package:
             self.assertFalse(any("/private/" in name for name in package.getnames()))
@@ -154,7 +189,7 @@ class SourceDistributionTests(unittest.TestCase):
 
     def test_changed_archive_fails_before_extraction(self):
         self.freeze("rc")
-        archive = package_source.build(self.root, "0.1.0", "rc", self.root / "output")
+        archive = package_source.build(self.root, self.base_version, "rc", self.root / "output")
         with tarfile.open(archive, "w:gz") as package:
             entry = tarfile.TarInfo("ha-echo-show-5/SOURCE_VERSION")
             entry.size = 6
