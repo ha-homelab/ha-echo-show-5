@@ -2,11 +2,69 @@
 
 This standalone page replaces the full Home Assistant dashboard with a large
 clock. A matching Front or Porch motion event shows that camera for 30 seconds;
-another event renews the lease, and the latest camera wins. Expiry returns to the
-clock. The interface, date and status messages are English. Camera video fills
+another event from the same camera renews the lease. Other automatic camera
+events do not replace an already playing camera. Expiry returns to the
+clock. The interface, date and status messages use English by default; English,
+Russian, German and Spanish are available through an explicit locale setting. Camera video fills
 the entire screen without a title or clock header. `object-fit: cover` preserves
 proportions and crops the excess at the edges instead of stretching or adding
 borders; timestamps embedded by a camera remain part of its video.
+
+Revision **`20261117-r17`** opens on **Liquid 3D**. The clock projects the
+tubes' curved cross sections in perspective as the digits turn, flex and
+morph. The calendar tile shows the local day, weekday, month and year, next
+to a numerical seconds display with a 60-tick progress ring. Tap the style
+button in the lower right to switch to **Classic** or back. The choice is saved
+in this display's browser storage. A fresh installation starts in Liquid 3D
+unless `clockStyle: "classic"` is set in `config.js`. The animation stops
+behind cameras and the Room panel or when the page is hidden. Reduced motion
+keeps the Liquid 3D colours and updates the seconds ring in single-second steps.
+
+Revision **`20261029-r15`** keeps a successful live static response even if
+the offline cache is unavailable or its refresh fails, for example because
+storage was evicted or its quota is exhausted. A cache-write failure no longer substitutes old content or a network
+error for a response that was already fetched successfully. Network failures
+still use the existing cached fallback. Dated r14 device acceptance remains
+separate from this source correction.
+
+Revision **`20261029-r14`** prepares camera playback behind the current clock or
+Room menu. Nothing switches until the first image has decoded, or WebRTC has
+both started playback and delivered a decoded/presented frame. There is no
+loading, connecting, delayed-frame or error screen. Initial failure leaves the
+current interface intact. Opening Room cancels a pending camera so a late frame
+cannot take the menu away. An established WebRTC failure returns silently to
+the clock after the stream adapter's existing bounded health checks; snapshot
+refresh failures retain the last good image for at most fifteen seconds before
+returning to the clock. Competing automatic camera events do not discard a
+working stream; explicit manual camera selection remains available. These
+changes preserve the one-decoder and one-request bounds.
+
+Revision **`20261029-r12`** adds an optional [room panel](../../docs/room-panel.md)
+with six fixed actions, four status readings, HA reminders, local timer controls,
+and an opt-in static offline cache/photo frame. A configured room session sensor
+guards automatic motion playback: the room must be freshly confirmed idle, and
+the Room menu must be closed. These options do not change the default clock or
+full-screen camera layout. Credentials and live sensor/camera responses are
+never stored in the offline cache. Local timers are browser timers, not native
+Android alarms; the runbook describes their suspension and reboot limits.
+
+Revision **`20261015-r11`** recovers when Home Assistant accepts WebSocket
+authentication before MQTT has registered its subscription command. An explicit
+`unknown_command` subscription failure closes the full event connection,
+discards partial subscriptions, returns to the clock and retries with exponential
+backoff from one second up to 30 seconds. Controls stay inactive until every
+subscription succeeds; earlier events are not replayed. Diagnostic status is
+`subscription_unavailable` during retry. Permission denials, other errors and
+malformed failure results remain blocked as `subscription_forbidden`; they do
+not start a permission retry loop. This recovery retains all r10 localization
+and camera presentation behavior.
+
+Revision **`20261015-r10`** adds the local `i18n.js` catalog, localized dates,
+accessible names and status text, with an optional 12-hour clock. Existing
+configurations remain English with a 24-hour clock. It preserves automatic
+playback, the masked loading surface and full-screen video from r9. The source
+and offline regression tests cover all four languages; that is not evidence of
+deployment, device font rendering or physical voice acceptance.
 
 Revision **`20261005-r9`** removes Android WebView's fallback play-circle poster
 from motion camera playback. An explicit same-origin black poster avoids the
@@ -72,6 +130,46 @@ HA serves `/local` files without authentication: the entity/topic mapping is
 visible there even though obtaining camera images still requires authorization.
 Keep the filled mapping out of the public Git repository.
 
+### Language and clock format
+
+Set these non-secret fields in the device's ignored `config.js`:
+
+```javascript
+locale: "en-US", // en / ru / de / es, optionally with a region
+hour12: false,   // false: 00:05; true: 12:05 AM (day period follows the locale)
+clockStyle: "liquid", // fresh-install default; use "classic" for plain digits
+timeZone: "America/Los_Angeles",
+```
+
+`en`, `ru`, `de` and `es` select `en-US`, `ru-RU`, `de-DE` and `es-ES`
+respectively. A language-region tag such as `en-GB`, `de-AT` or `es-MX` retains
+regional date formatting. Input is case-insensitive; unsupported languages and
+malformed tags fall back to `en-US`. Browser preferences and URL parameters do
+not override this setting. `hour12` must be a boolean when supplied; omission
+keeps the existing 24-hour format. The configured IANA time zone controls the
+date and daylight saving transitions independently of the locale.
+
+Display strings are in the same-origin `i18n.js` file: page title, accessible
+clock/camera/image/video names, loading/connecting/delayed/unavailable messages
+and default Front/Porch names. No translation service, remote font or additional
+network request is used. `document.documentElement.lang` identifies the active
+language for assistive technology. If Android's `Intl` library lacks the chosen
+date locale, the clock/date fall back to English while translated page text
+remains available. The non-sensitive `data-format-locale` attribute on `<html>`
+shows the formatter's actual locale.
+
+An explicit camera `label` is operator-provided text and is not translated;
+omit it to use the localized default. Labels remain accessible names, never
+visible overlays over video. Do **not** translate camera role keys (`front`,
+`porch`), entity IDs, MQTT topics, matching payloads or `jsonName`: those identify
+existing integrations. Localized text is inserted as text/attributes, never HTML.
+
+This setting only translates this clock/camera page. It does not change Android,
+VACA, Home Assistant, OTT/Jitsi, spoken wake words or the assistant pipeline's
+language. Diagnostic error codes remain stable for scripts and troubleshooting.
+Changing locale requires the same complete, newly versioned deployment as any
+other configuration update; see the installation steps below.
+
 The page uses VACA's existing native external-auth bridge. Short-lived tokens
 stay in memory and authorize same-origin HA camera and WebSocket requests.
 If HA rejects a video authentication challenge, the adapter forces one native
@@ -87,6 +185,10 @@ session. Confirm that the existing session can subscribe; do not silently grant
 an ordinary display account administrator access. If it cannot, the clock still
 works but automatic camera activation needs a separately designed restricted
 event adapter. Subscription failures are visible in `Show5Auth.status()`.
+An `unknown_command` result can mean that HA is still starting its integrations:
+the page reconnects automatically as described in r11 above. It does not request
+new permissions or change the account. A persistent unavailable result still
+requires checking that MQTT and the expected HA commands are installed/enabled.
 
 The video adapter opens its own authenticated same-origin HA WebSocket, obtains
 the camera's client configuration, then exchanges offer, answer and bounded ICE
@@ -101,26 +203,39 @@ do not add external scripts, frames or navigation to this authenticated page.
 
 ## Installation
 
-1. Back up any existing `/config/www/show5-display` directory outside `/config/www`.
-2. Copy the six assets `display.css`, `display.js`, `stream.js`, `auth.js`,
-   `blank-video.svg` and the filled `config.js` to
-   `/config/www/show5-display/`. Copy the source `index.html` as
-   **`index-20261005-r9.html`**, with all six asset URL versions set to
-   **`?v=20261005-r9`**. Do not copy tests or backup files.
-3. Open `/local/show5-display/index-20261005-r9.html?external_auth=1` in the selected VACA
-   WebView. Verify the clock and the sanitized `Show5Auth.status()` result.
+1. Keep a private backup of the selected device's existing complete display
+   release outside `/config/www`.
+2. Create a new versioned directory, for example
+   `/config/www/show5-display-20261117-r17/`. Copy these **ten assets**:
+   `display.css`, `i18n.js`, `room.js`, `stream.js`, `auth.js`, `liquid-clock.js`, `display.js`,
+   `blank-video.svg`, `offline-worker.js`, and the filled `config.js`.
+   Copy the source `index.html` as **`index-20261117-r17.html`**. That makes
+   **eleven files**, including the HTML entry and deployment-specific configuration.
+   Keep every versioned asset URL in the HTML at **`?v=20261117-r17`** for this
+   release. Preserve the deferred script order: configuration, i18n, room,
+   stream, auth, liquid clock, then display. Do not copy tests, private data or backup files.
+3. Open
+   `/local/show5-display-20261117-r17/index-20261117-r17.html?external_auth=1`
+   in the selected VACA WebView. Verify the clock and the sanitized
+   `Show5Auth.status()` result. The directory prefix may identify the endpoint;
+   keep each endpoint's configuration and service-worker scope separate.
 4. Configure the selected device's persistent home path as described below.
    A one-time browser navigation alone does not survive VACA Refresh/restart.
-5. Check each camera, the return to clock and the unchanged voice assistant.
+5. Check each camera, the silent first-frame transition, the return to clock,
+   optional room controls and the unchanged voice assistant. If offline mode
+   is enabled, let its initial cache installation finish online before testing
+   an offline reload. See [room panel and offline clock](../../docs/room-panel.md).
 
 HA `/local` responses can be cached for 31 days. VACA uses `LOAD_DEFAULT` and
 its Refresh action does not clear the WebView cache. **Every deployed update,
-including a configuration-only change, needs a new entry filename and a new
-version on all six asset URLs in the HTML.** Change the selected entry's home
-path to that new filename after copying the complete release. Keep a private
-backup of the previous complete release; a rollback also needs a fresh release
-ID because the original asset URLs may already be cached. Restarting the app
-alone is not a cache invalidation strategy.
+including a configuration-only change, needs a new release directory, entry
+filename and version on all versioned asset URLs in the HTML.** The offline
+worker reads its dependencies relative to that directory, so changing only the
+HTML query strings is insufficient to isolate its cached configuration. Change
+the selected entry's home path after copying the complete release. Keep a
+private backup of the previous complete release; a rollback also needs a fresh
+release ID because original asset URLs may already be cached. Restarting the
+app alone is not a cache invalidation strategy.
 
 ### Persistent VACA home path
 
@@ -139,7 +254,7 @@ Deploy the patch to the HA configuration volume, validate configuration and
 perform one normal HA Core restart to load changed Python modules. An integration
 reload alone does not reliably import edited Python code. Then edit only the
 intended VACA config entry's options, retaining its existing `ha_url`, and set
-`ha_dashboard` to `/local/show5-display/index-20261005-r9.html`. VACA adds `external_auth=1`.
+`ha_dashboard` to `/local/show5-display/index-20261015-r11.html`. VACA adds `external_auth=1`.
 The entry's existing update listener reloads that entry after saving options.
 
 Check the selected device after VACA Refresh and an app restart. Recheck this
@@ -159,6 +274,14 @@ Run the offline tests from the repository root:
 node --test integrations/show5-display/tests/*.cjs
 python3 -m unittest discover -s integrations/show5-display/tests -p 'test_*.py' -v
 ```
+
+Localization tests check complete catalogs, hostile/unknown locale fallback,
+regional tags, translated DOM/status output, midnight and daylight saving,
+12-hour formatting, reduced `Intl` support and unchanged camera IDs. Existing
+tests still exercise authentication, motion leases, frame retention, video
+startup/cleanup and the hidden native play poster. On the actual Show, also check
+the chosen alphabet, the full date and the 12-hour marker if enabled: a desktop
+test cannot establish Android font coverage or layout at the device's density.
 
 On the selected device, inspect `Show5Auth.status()` without logging tokens.
 Its MQTT-ready status establishes the event connection, not successful video
@@ -207,6 +330,18 @@ Each request is bounded to ten seconds and 10 MiB, and requests never overlap.
 Switching camera, hiding the page or lease expiry clears images and revokes
 their object URLs. Select this fallback deliberately and deploy the changed
 configuration under a new release version.
+
+## Installed update, October 15, 2026
+
+Both converted Shows now use complete versioned `20261015-r11` asset sets,
+including `i18n.js`, with English and 24-hour time retained. Previous asset sets
+and private HA option snapshots are kept for rollback. Other device settings,
+selected assistants and satellite identities were preserved.
+
+The deployment was checked separately from desktop localization rendering.
+Current device-level camera observations and their limits are recorded in the
+[validation wiki](../../docs/wiki/Validation.md); the dated records below describe
+earlier builds and are not a new long-duration acceptance test.
 
 ## Observed deployment, October 4, 2026
 

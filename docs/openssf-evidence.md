@@ -13,7 +13,7 @@ leaves unverified criteria unknown.
 - Contribution requirements, test policy and test invocation: [CONTRIBUTING](../CONTRIBUTING.md).
 - Private reporting process and response policy: [SECURITY](../SECURITY.md).
 - Trust boundaries, source references and negative-test evidence: [security design](security-design.md).
-- Build/test automation: [workflow](../.github/workflows/tests.yml) and [actual run results](https://github.com/ha-homelab/ha-echo-show-5/actions).
+- Build/test automation: [workflow](https://github.com/ha-homelab/ha-echo-show-5/blob/main/.github/workflows/tests.yml) and [actual run results](https://github.com/ha-homelab/ha-echo-show-5/actions).
 
 
 ## Initial scanner inventory — 2026-10-08
@@ -28,12 +28,13 @@ analyzed.
 
 ## Unresolved criteria and applicability
 
-An explicit project-source license grant is absent. Resolve source ownership and license choice, including third-party conversion artifacts, before claiming FLOSS eligibility. Preserve pending physical voice/power-cycle acceptance from the existing runbook.
+Original project code and documentation use [MIT](../LICENSE). The [third-party notices](../THIRD_PARTY_NOTICES.md) preserve separate conversion-artifact and patch-fragment terms. Preserve pending physical voice/power-cycle acceptance from the existing runbook.
 
-The project maintainer must confirm secure-design/common-error knowledge for
-this project and supply the history of bug, enhancement and vulnerability
-reports across all channels. Confirm actual private-reporting availability and
-review/branch settings. Verify releases have meaningful change/security notes;
+On 2026-10-16, the maintainer personally confirmed secure-design/common-error
+knowledge and no bug, enhancement or vulnerability reports outside GitHub in
+the preceding twelve months. GitHub private reporting is enabled. See
+[quality evidence and limitations](quality.md); public issue history and actual
+review/branch settings still require their own current evidence. Verify releases have meaningful change/security notes;
 measure test coverage and map static/dynamic analysis to every project-owned
 language. Review each cryptographic criterion individually. Do not transfer
 another repository's attestations, badge identifier or test results here.
