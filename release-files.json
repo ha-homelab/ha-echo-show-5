@@ -70,6 +70,8 @@
     "docs/quality.md",
     "docs/rc-fuzzing.md",
     "docs/release-audit.md",
+    "docs/release-distribution.md",
+    "docs/release-github-cli.md",
     "docs/release-packaging.md",
     "docs/release-workflow.md",
     "docs/remote-admin-tools.md",
