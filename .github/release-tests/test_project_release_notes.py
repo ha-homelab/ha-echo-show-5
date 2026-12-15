@@ -12,12 +12,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import release_control as release
 import version_plan
+import version_state
 
 
 class ProjectReleaseNotesTests(unittest.TestCase):
     def test_current_base_has_publishable_source_bound_notes(self):
         policy = json.loads((ROOT / ".release-policy.json").read_text())
-        version = version_plan.read_base_version(ROOT, policy)
+        version = version_state.base_version(ROOT, policy)
         source = "a" * 40
         raw = (ROOT / "CHANGELOG.md").read_bytes()
         response = {

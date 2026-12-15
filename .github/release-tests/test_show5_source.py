@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import package_source
 import stage_release_assets
 import version_plan
+import version_state
 import version_receipt
 
 
@@ -49,7 +50,7 @@ class SourceDistributionTests(unittest.TestCase):
             "Synthetic source snapshot",
         )
         self.policy = json.loads((self.root / ".release-policy.json").read_text())
-        self.base_version = version_plan.read_base_version(ROOT, self.policy)
+        self.base_version = version_state.base_version(ROOT, self.policy)
 
     def command(self, *args):
         return subprocess.check_output(
