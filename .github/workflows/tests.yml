@@ -10,7 +10,7 @@ jobs:
       contents: read
   browser-compatibility:
     name: Clock and authentication browser acceptance
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@d1dcd6a948c6965481a57a4790cb3188f0465e75 # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/typescript-ci.yml@89b4bf4acc70d715ee546e264a837f18adbc4add # main
     permissions:
       contents: read
     with:
